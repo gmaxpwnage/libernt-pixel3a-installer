@@ -37,7 +37,9 @@ installs. U-Boot takes the addresses of the radios from the phone's own bootload
 | `build/pack.py` | makes the files of a release |
 | `test/run.py` | runs the page in Chromium against a simulated phone (`test/phone.js`) |
 
-To publish a new version: build, run `test/run.py release-dir`, and make a release with the files from `pack.py`. The workflow then puts them on the page.
+To publish a new version: build, run `test/run.py release-dir`, and make a release with the files from `pack.py`. Then push to `main` or run
+`gh workflow run Pages --ref main`, which puts the files of the newest release on the page. The run that the release starts by itself is refused, because only
+`main` may deploy.
 
 ## License and sources
 
