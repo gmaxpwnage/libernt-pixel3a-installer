@@ -1,5 +1,5 @@
 diff --git a/arch/arm/mach-snapdragon/board.c b/arch/arm/mach-snapdragon/board.c
-index 034a94a4..d3685ced 100644
+index 034a94a4..3fe4b49a 100644
 --- a/arch/arm/mach-snapdragon/board.c
 +++ b/arch/arm/mach-snapdragon/board.c
 @@ -11,6 +11,7 @@
@@ -18,7 +18,7 @@ index 034a94a4..d3685ced 100644
  #include <scsi.h>
  #include <soc/qcom/smem.h>
  #include <sort.h>
-@@ -285,10 +287,93 @@ static void qcom_set_wlan_region(void *blob)
+@@ -285,10 +287,120 @@ static void qcom_set_wlan_region(void *blob)
  		fdt_setprop_string(blob, node, "libernt,region", regions[number[0] - '0']);
  }
  
@@ -66,30 +66,53 @@ index 034a94a4..d3685ced 100644
 +		printf("Bluetooth: the node is incomplete\n");
 +}
 +
-+/* The last range that LiberNT may write is vendor_b together with userdata. Phones have storage chips
-+ * of slightly different sizes and userdata takes what is left, so end the range where it ends.
++/* The boot slot that this U-Boot was started from, 'a' or 'b', as Google's bootloader tells it in its
++ * command line. 0 if it does not.
++ */
++static char sargo_slot(void)
++{
++	const void *fdt = (const void *)get_prev_bl_fdt_addr();
++	const char *cmdline;
++	char suffix[4];
++	int node;
++
++	if (!fdt || fdt_check_header(fdt))
++		return 0;
++
++	node = fdt_path_offset(fdt, "/chosen");
++	if (node < 0)
++		return 0;
++
++	cmdline = fdt_stringlist_get(fdt, node, "bootargs", 0, NULL);
++	if (!cmdline || get_cmdline_option(cmdline, "androidboot.slot_suffix=", suffix, sizeof(suffix)))
++		return 0;
++
++	if (suffix[0] != '_' || (suffix[1] != 'a' && suffix[1] != 'b') || suffix[2])
++		return 0;
++
++	return suffix[1];
++}
++
++/* LiberNT may write two ranges: vendor of the slot it starts from, which holds its boot files, and
++ * userdata. Android and its firmware are in the other slot. Phones have storage chips of slightly
++ * different sizes and userdata takes what is left, so the ranges come from the partition table.
 + */
 +static void sargo_fit_storage(void *blob)
 +{
++	char name[] = { 'v', 'e', 'n', 'd', 'o', 'r', '_', sargo_slot(), 0 };
 +	struct disk_partition vendor, userdata;
 +	struct blk_desc *desc;
-+	const fdt32_t *cells;
 +	fdt32_t ranges[4];
-+	int node, len;
++	int node;
 +
 +	node = fdt_path_offset(blob, "/soc@0/mmc@7c4000");
 +	if (node < 0)
 +		return;
-+	cells = fdt_getprop(blob, node, "libernt,writable-sectors", &len);
-+	if (!cells || len != sizeof(ranges))
-+		return;
-+	memcpy(ranges, cells, sizeof(ranges));
 +
 +	desc = blk_get_dev("mmc", 0);
-+	if (!desc || part_get_info_by_name(desc, "vendor_b", &vendor) < 1 ||
++	if (!name[7] || !desc || part_get_info_by_name(desc, name, &vendor) < 1 ||
 +	    part_get_info_by_name(desc, "userdata", &userdata) < 1 ||
-+	    vendor.start != fdt32_to_cpu(ranges[2]) ||
-+	    userdata.start != vendor.start + vendor.size ||
++	    vendor.start + vendor.size > userdata.start ||
 +	    userdata.start + userdata.size > desc->lba) {
 +		/* Not the table this was made for: LiberNT writes nothing without the property */
 +		printf("Storage: unexpected partitions, it stays read-only\n");
@@ -97,8 +120,12 @@ index 034a94a4..d3685ced 100644
 +		return;
 +	}
 +
-+	ranges[3] = cpu_to_fdt32(vendor.size + userdata.size);
-+	fdt_setprop_inplace(blob, node, "libernt,writable-sectors", ranges, sizeof(ranges));
++	ranges[0] = cpu_to_fdt32(vendor.start);
++	ranges[1] = cpu_to_fdt32(vendor.size);
++	ranges[2] = cpu_to_fdt32(userdata.start);
++	ranges[3] = cpu_to_fdt32(userdata.size);
++	if (fdt_setprop(blob, node, "libernt,writable-sectors", ranges, sizeof(ranges)))
++		fdt_delprop(blob, node, "libernt,writable-sectors");
 +}
 +
  /* Boards with their own changes replace this */
@@ -112,3 +139,37 @@ index 034a94a4..d3685ced 100644
  
  	return 0;
  }
+@@ -518,6 +630,14 @@ int board_late_init(void)
+ 	qcom_smem_init();
+ 
+ 	configure_env();
++	if (ofnode_device_is_compatible(ofnode_root(), "google,sargo")) {
++		const char slot[] = { sargo_slot(), 0 };
++
++		/* The start command finds the boot files of LiberNT with this */
++		if (slot[0])
++			env_set("slot", slot);
++	}
++
+ 	qcom_late_init();
+ 
+ 	qcom_show_boot_context();
+diff --git a/board/qualcomm/sargo-onboard.env b/board/qualcomm/sargo-onboard.env
+index cbd61df9..64e4cb93 100644
+--- a/board/qualcomm/sargo-onboard.env
++++ b/board/qualcomm/sargo-onboard.env
+@@ -1,10 +1,11 @@
+ # The build takes this file as it is, without a preprocessor, so other files cannot be included here.
+ fastboot=fastboot -l $fastboot_addr_r usb 0
+ 
+-# LiberNT from the phone's own storage: vendor_b holds its boot manager. LiberNT expects the touch chip powered,
++# LiberNT from the phone's own storage: vendor_a or vendor_b holds its boot manager,
++# in the slot that U-Boot itself was started from ($slot, set by the board code). LiberNT expects the touch chip powered,
+ # out of reset and answering. If there is nothing to start, the phone waits in fastboot. slot_ok keeps the phone's
+-# bootloader from leaving slot B after three starts.
++# bootloader from leaving the slot after three starts.
+ touch_on=regulator dev ts_1p8_supply; regulator enable; gpio clear 135; gpio set 99; sleep 1; i2c dev 0; i2c probe 20
+-onboard=mmc dev 0; part number mmc 0 vendor_b n; if load mmc 0:$n $kernel_addr_r /EFI/BOOT/bootaa64.efi; then slot_ok mmc 0 b; bootefi $kernel_addr_r; fi
++onboard=mmc dev 0; part number mmc 0 vendor_$slot n; if load mmc 0:$n $kernel_addr_r /EFI/BOOT/bootaa64.efi; then slot_ok mmc 0 $slot; bootefi $kernel_addr_r; fi
+ bootcmd=run touch_on; run onboard; run fastboot
+ bootmenu_0=Start LiberNT=run touch_on; run onboard; pause

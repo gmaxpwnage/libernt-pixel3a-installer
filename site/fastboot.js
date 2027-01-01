@@ -83,7 +83,7 @@ export class Fastboot {
   // Puts data into the memory of the phone
   async download(data, progress = () => {}) {
     const size = data.byteLength.toString(16).padStart(8, '0');
-    const { value } = await this.command(`download:${size}`, { until: 'DATA' });
+    const { value } = await this.command(`download:${size}`, { until: 'DATA', ms: 120000 }); // it may still write the piece before
     if (parseInt(value, 16) !== data.byteLength) throw new ConnectionError('The phone expects another amount of data.');
     for (let at = 0; at < data.byteLength; at += CHUNK) {
       const part = data.subarray(at, Math.min(at + CHUNK, data.byteLength));
@@ -92,9 +92,52 @@ export class Fastboot {
     }
     await this.finish('data', 20000);
   }
+
+  // Writes data at a place (in bytes) of a partition and leaves the rest of it alone. An image may have up to limit bytes.
+  async flash(name, size, at, data, limit, progress = () => {}) {
+    const most = Math.floor((limit - 4096) / BLOCK) * BLOCK;
+    for (let from = 0; from < data.byteLength; from += most) {
+      const part = data.subarray(from, from + most);
+      await this.download(sparse(size, at + from, part), n => progress(from + Math.min(n, part.byteLength)));
+      await this.command(`flash:${name}`, { ms: 120000 });
+    }
+    // The bootloader says OKAY first and writes afterwards. If that fails, only the next sparse image is told: send one without data.
+    await this.download(sparse(size, size, new Uint8Array(0)));
+    await this.command(`flash:${name}`, { ms: 120000 });
+  }
+
+  // SHA-1 of a part of a partition, as the bootloader reads it. Undefined if it cannot do that; it refuses userdata.
+  async sha1(name, at, size) {
+    try {
+      const { info } = await this.command(`oem sha1sum ${name} ${at} ${size}`, { ms: 120000 });
+      return info.map(l => l.trim().toLowerCase()).find(l => /^[0-9a-f]{40}$/.test(l));
+    } catch (e) {
+      if (e instanceof FastbootError && /not supported|invalid oem|unknown/i.test(e.message)) return undefined;
+      throw e;
+    }
+  }
 }
 
-// The U-Boot that the installer runs from the phone's memory: it takes commands and hands back their output
+// An Android sparse image of a partition of size bytes: data at one place, and nothing said about the rest
+const BLOCK = 4096;
+export function sparse(size, at, data) {
+  if (size % BLOCK || at % BLOCK || data.byteLength % BLOCK || at + data.byteLength > size) throw new Error('This piece does not fit into its partition.');
+  const SKIP = 0xcac3, RAW = 0xcac1, after = size - at - data.byteLength;
+  const chunks = [[SKIP, at], [RAW, data.byteLength], [SKIP, after]].filter(([, n]) => n);
+  const image = new Uint8Array(28 + 12 * chunks.length + data.byteLength), v = new DataView(image.buffer);
+  v.setUint32(0, 0xed26ff3a, true); v.setUint16(4, 1, true); v.setUint16(8, 28, true); v.setUint16(10, 12, true);
+  v.setUint32(12, BLOCK, true); v.setUint32(16, size / BLOCK, true); v.setUint32(20, chunks.length, true);
+  let to = 28;
+  for (const [kind, n] of chunks) {
+    const holds = kind === RAW ? n : 0;
+    v.setUint16(to, kind, true); v.setUint32(to + 4, n / BLOCK, true); v.setUint32(to + 8, 12 + holds, true); to += 12;
+    if (holds) { image.set(data, to); to += n; }
+  }
+  return image;
+}
+
+// The U-Boot that the installer runs from the phone's memory. The installer only reads with it: the bootloader can tell neither the IDs
+// in the partition table nor what the partitions hold.
 export class Loader extends Fastboot {
   async console() {
     try { return (await this.command('oem console', { ms: 15000 })).info; }
@@ -132,41 +175,6 @@ export class Loader extends Fastboot {
     }
     await this.finish('upload', 10000);
     return data.subarray(0, wanted * 512);
-  }
-
-  // Sectors that the storage chip erases together
-  async eraseGroup() {
-    const found = /Erase Group Size: ([\d.]+) ([KM])iB/.exec(await this.run('mmc info'));
-    const sectors = found ? found[1] * (found[2] === 'M' ? 2048 : 2) : 0;
-    if (!Number.isInteger(sectors) || sectors < 1 || sectors & (sectors - 1) || sectors > 65536) throw new Error('The phone does not tell how its storage is erased.');
-    return sectors;
-  }
-
-  // Fills sectors with zeros. A chip may extend an erase to whole groups, and so into the partition beside it: only the groups that
-  // lie completely inside are erased, the rest is written.
-  async clear(first, count, group) {
-    const end = first + count, from = Math.ceil(first / group) * group, to = Math.floor(end / group) * group, most = Math.floor(0x200000 / group) * group;
-    const zero = async (a, b) => { if (b > a) await this.write(a, new Uint8Array((b - a) * 512)); };
-    if (from >= to) return zero(first, end);
-    await zero(first, from);
-    for (let at = from; at < to; at += most) {
-      const n = Math.min(most, to - at);
-      await this.run(`mmc erase ${at.toString(16)} ${n.toString(16)}`, /erased: *OK/, 120000);
-    }
-    await zero(to, end);
-  }
-
-  async write(sector, data, progress) {
-    await this.download(data, progress);
-    await this.run(`mmc write $fastboot_addr_r ${sector.toString(16)} ${(data.byteLength / 512).toString(16)}`, /written: *OK/);
-  }
-
-  // CRC-32 of sectors as the storage returns them
-  async checksum(sector, count) {
-    await this.run('mw.l $fastboot_addr_r deadbeef 100');
-    await this.run(`mmc read $fastboot_addr_r ${sector.toString(16)} ${count.toString(16)}`, /blocks read: *OK/);
-    const out = await this.run(`crc32 $fastboot_addr_r ${(count * 512).toString(16)}`, /==> [0-9a-f]{8}/);
-    return parseInt(/==> ([0-9a-f]{8})/.exec(out)[1], 16);
   }
 
   async toBootloader() {

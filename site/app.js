@@ -1,11 +1,10 @@
 // The steps of the installation
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { Fastboot, Loader, FILTER, ConnectionError, FastbootError, sleep } from './fastboot.js';
-import { PhoneError, parseTable, checkLayout, checkSlotB, checkAndroid, personalize, crc32 } from './phone.js';
+import { PhoneError, parseTable, checkLayout, inSlot, checkStart, checkAndroid, personalize, crc32 } from './phone.js';
 
 const $ = id => document.getElementById(id), usb = navigator.usb, IMAGES = 'images/';
-const SAMPLES = 24, SAMPLE = 16384; // how many samples, and the sectors of one
-let phone, manifest, busy = false, lines = [];
+let phone, serial, active, manifest, busy = false, lines = [];
 
 function log(t) {
   lines.push(`${new Date().toTimeString().slice(0, 8)} ${t}`);
@@ -59,11 +58,12 @@ async function choose() { // needs a click
   phone = null;
   const device = await usb.requestDevice({ filters: [FILTER] });
   phone = await attach(device);
+  serial = phone.isLoader ? undefined : device.serialNumber;
   log(`Connected: ${phone.version}`);
   return phone;
 }
 // Waits for the phone to come back as the loader or the bootloader. The browser may ask again, as for a new device.
-async function comeBack(loader, what) {
+async function comeBack(loader, what = '') {
   const kind = loader ? Loader : Fastboot, right = p => p.isLoader === loader, end = Date.now() + 15000;
   await phone.close(); phone = null;
   const attempt = async device => {
@@ -79,7 +79,7 @@ async function comeBack(loader, what) {
     }
     await sleep(700);
   }
-  status(`${what} Click "Connect again" and choose the phone once more.`);
+  status(`${what} Click "Connect again" and choose the phone once more.`.trim());
   for (;;) {
     await new Promise(go => { $('main').textContent = 'Connect again'; $('main').hidden = $('main').disabled = false; $('main').onclick = go; });
     $('problem').hidden = true;
@@ -119,7 +119,8 @@ async function inspect() {
     const other = product === 'bonito' ? 'This is a Pixel 3a XL.' : `This phone calls itself "${product || 'unknown'}".`;
     throw new PhoneError(`${other} Only the Pixel 3a works.`);
   }
-  log(`Slot ${await phone.getvar('current-slot')}, battery ${await phone.getvar('battery-voltage')} mV`);
+  active = await phone.getvar('current-slot');
+  log(`Slot ${active}, battery ${await phone.getvar('battery-voltage')} mV`);
   if (await phone.getvar('unlocked') !== 'yes') return unlock();
   if (await phone.getvar('battery-soc-ok') === 'no') throw new PhoneError('The battery is too low. Charge the phone first.');
   ready();
@@ -151,6 +152,7 @@ function ready(note = 'This is a Pixel 3a, and it is unlocked.') {
     <p>This downloads ${Math.round(size / 1e6)} MB, erases the phone and installs LiberNT. Leave the cable connected and this page open.</p>`, ['Install LiberNT', install]);
 }
 
+const hex = d => [...new Uint8Array(d)].map(b => b.toString(16).padStart(2, '0')).join('');
 async function fetchChecked(item, progress) {
   for (let attempt = 1; ; attempt++) {
     try {
@@ -162,8 +164,8 @@ async function fetchChecked(item, progress) {
         if (done) break;
         parts.push(value); size += value.byteLength; progress(size);
       }
-      const blob = new Blob(parts), hash = new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()));
-      if ([...hash].map(b => b.toString(16).padStart(2, '0')).join('') !== item.sha256) throw new Error('the file arrived damaged');
+      const blob = new Blob(parts);
+      if (hex(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer())) !== item.sha256) throw new Error('the file arrived damaged');
       return blob;
     } catch (e) {
       log(`${item.file}, attempt ${attempt}: ${e.message}`);
@@ -174,6 +176,35 @@ async function fetchChecked(item, progress) {
 }
 const unpack = async blob => new Uint8Array(await new Response(blob.stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
 
+// Starts U-Boot in the phone's memory, which only reads: the partition table with its IDs, and in which slots a complete Android is.
+// Then the phone returns to its own bootloader. choose gets what was found and decides before that, its answer comes back as choice.
+async function look(loader, choose) {
+  if (!phone.isLoader) {
+    status('Starting the loader on the phone');
+    await phone.download(new Uint8Array(await loader.arrayBuffer()));
+    await phone.leave('boot');
+    await comeBack(true);
+  }
+  await phone.prepare();
+  status('Checking the phone');
+  const table = parseTable(await phone.read(0, 34)), androids = [];
+  let choice, problem;
+  for (const slot of active === 'b' ? ['b', 'a'] : ['a', 'b']) { // the one in use first
+    try { await checkAndroid(phone, table, slot); androids.push(slot); }
+    catch (e) { if (!(e instanceof PhoneError)) throw e; log(e.message); }
+  }
+  try {
+    if (!androids.length) throw Object.assign(new PhoneError('This phone holds no complete Android.'), { help: 'android' });
+    choice = await choose(table, androids);
+  } catch (e) { if (!(e instanceof PhoneError)) throw e; problem = e; }
+  status('Returning to the bootloader'); // also after a problem, so that the phone is ready for what has to be done
+  await phone.toBootloader();
+  await comeBack(false, 'The phone is in its bootloader again.');
+  if (problem) throw problem;
+  if (await phone.getvar('product') !== 'sargo' || (serial && phone.device.serialNumber !== serial)) throw new PhoneError('This is another phone than before.');
+  return { table, choice };
+}
+
 async function install() {
   const leave = e => { e.preventDefault(); e.returnValue = ''; };
   let lock, changed = false;
@@ -181,7 +212,7 @@ async function install() {
   try {
     lock = await navigator.wakeLock?.request('screen').catch(() => null);
     $('main').hidden = true;
-    $('view').innerHTML = '<h2>Installing</h2><p>Leave the cable connected and this page open. The phone shows technical text meanwhile.</p>';
+    $('view').innerHTML = '<h2>Installing</h2><p>Leave the cable connected and this page open.</p>';
 
     // 1. Everything is on this computer before the phone is touched
     const pieces = manifest.partitions.flatMap(p => p.pieces), files = new Map(), total = [manifest.loader, ...pieces].reduce((n, p) => n + p.fileSize, 0);
@@ -191,59 +222,61 @@ async function install() {
       have += item.fileSize;
     }
 
-    // 2. U-Boot runs from the phone's memory and can reach its storage
-    if (!phone.isLoader) {
-      status('Starting the loader on the phone');
-      await phone.download(new Uint8Array(await files.get(manifest.loader.file).arrayBuffer()));
-      await phone.leave('boot');
-      await comeBack(true, 'The loader runs on the phone.');
-    }
-    await phone.prepare();
+    // 2. Look at the phone, and choose the slot that Android does not use
+    const { table, choice: target } = await look(files.get(manifest.loader.file), async (table, androids) => {
+      const slots = manifest.slots ?? ['b']; // U-Boot of older releases only starts from slot B
+      let problem;
+      for (const android of androids) {
+        const slot = android === 'a' ? 'b' : 'a';
+        if (!slots.includes(slot)) { problem ??= new PhoneError(`Android is in slot B of this phone, and this release only works with Android in slot A.`); continue; }
+        try { await checkStart(phone, table, slot); checkLayout(table, inSlot(manifest, slot)); return slot; }
+        catch (e) { if (!(e instanceof PhoneError)) throw e; log(e.message); problem = e; }
+      }
+      throw problem;
+    });
+    const partitions = inSlot(manifest, target);
+    log(`Android is in slot ${target === 'a' ? 'B' : 'A'}, LiberNT goes into slot ${target.toUpperCase()}`);
 
-    // 3. Look before erasing
-    status('Checking the phone');
-    const table = parseTable(await phone.read(0, 34));
-    checkLayout(table, manifest);
-    await checkSlotB(phone, table);
-    await checkAndroid(phone, table);
-    const group = await phone.eraseGroup();
+    // 3. The phone's own bootloader does all the writing
+    const limit = parseInt(await phone.getvar('max-download-size')) || 0x10000000;
+    // Without this, the bootloader leaves the vendor partition to Android's fastbootd
+    try { await phone.command('oem allow-flash-super'); } catch (e) { if (!(e instanceof FastbootError)) throw e; log(`allow-flash-super: ${e.message}`); }
 
-    // 4. Write. boot_b comes last: until then the phone does not start from slot B.
+    // 4. Write. U-Boot comes last: until then the slot does not start LiberNT.
     const bytes = pieces.reduce((n, p) => n + p.size, 0);
     let written = 0;
-    changed = true;
-    for (const part of manifest.partitions) {
-      status('Erasing');
-      await phone.clear(part.first, part.sectors, group);
+    for (const part of partitions) {
+      const size = part.sectors * 512, whole = part.name.startsWith('boot_');
+      if (part.name === 'userdata') { status('Erasing'); await phone.command('erase:userdata', { ms: 180000 }); }
       for (const piece of part.pieces) {
-        const data = await unpack(files.get(piece.file));
+        let data = await unpack(files.get(piece.file)), at = piece.at * 512;
         if (data.byteLength !== piece.size || crc32(data) !== piece.crc32) throw new Error(`${piece.file} did not unpack correctly.`);
         personalize(piece, data, part, table);
-        piece.onPhone = crc32(data);
-        await phone.write(part.first + piece.at, data, n => status(`Writing: ${(written + n) >> 20} of ${bytes >> 20} MB`, (written + n) / bytes));
+        const progress = n => { const now = written + Math.min(n, piece.size); status(`Writing: ${now >> 20} of ${bytes >> 20} MB`, now / bytes); };
+        try {
+          // The complete boot partition, so that nothing of the old one stays behind. Sparse as well: the bootloader fills gaps
+          // in the header of a raw boot image, such as U-Boot's empty command line, from the boot partition of the active slot.
+          if (whole) { const all = new Uint8Array(size); all.set(data, at); data = all; at = 0; }
+          await phone.flash(part.name, size, at, data, limit, progress);
+        } catch (e) {
+          if (!changed && e instanceof FastbootError && /fastbootd|not allowed/i.test(e.message))
+            throw Object.assign(new PhoneError(`The phone's bootloader does not accept the boot files (${e.message}).`), { help: 'android' });
+          changed = true;
+          throw e instanceof FastbootError ? new Error(`The phone could not write ${part.name}: ${e.message}`) : e;
+        }
+        changed = true;
         written += piece.size;
+        if (part.name === 'userdata') continue; // the bootloader gives no checksums of it
+        status(`Checking ${part.name}`);
+        const have = await phone.sha1(part.name, at, data.byteLength);
+        if (!have) log(`No checksum of ${part.name}`);
+        else if (have !== hex(await crypto.subtle.digest('SHA-1', data))) throw new Error(`The phone's storage returns other data than was written (${part.name}).`);
       }
     }
 
-    // 5. Read everything back, and samples of what has to be empty
-    const empty = crc32(new Uint8Array(SAMPLE * 512)), checks = [];
-    for (const part of manifest.partitions) {
-      for (const p of part.pieces) checks.push([part.first + p.at, p.size / 512, p.onPhone, part.name]);
-      const used = new Set(part.pieces.map(p => Math.floor(p.at / 131072))), free = [];
-      for (let i = 0; i * 131072 + SAMPLE <= part.sectors; i++) if (!used.has(i)) free.push(i);
-      const some = free.filter((_, i) => i % Math.ceil(free.length / SAMPLES) === 0 || i === free.length - 1);
-      for (const i of some) checks.push([part.first + i * 131072, SAMPLE, empty, part.name]);
-    }
-    for (const [i, [sector, count, want, name]] of checks.entries()) {
-      status('Checking what was written', i / checks.length);
-      if (await phone.checksum(sector, count) !== want) throw new Error(`The phone's storage returns other data than was written (${name}, sector ${sector}).`);
-    }
-
-    // 6. Start from slot B
+    // 5. Start from the slot of LiberNT
     status('Restarting the phone');
-    await phone.toBootloader();
-    await comeBack(false, 'The phone is in its bootloader again.');
-    await phone.command('set_active:b');
+    await phone.command(`set_active:${target}`);
     log(`Slot ${await phone.getvar('current-slot')}`);
     await phone.leave('reboot');
     await phone.close(); phone = null;
@@ -278,16 +311,19 @@ function offerAndroid() {
 }
 async function backToAndroid() {
   await choose();
-  if (phone.isLoader) { phone = await attach(phone.device, Loader); await phone.prepare(); await phone.toBootloader(); await comeBack(false, 'The phone is in its bootloader.'); }
-  if (await phone.getvar('product') !== 'sargo') throw new PhoneError('This is not a Pixel 3a.');
+  active = undefined;
+  if (phone.isLoader) phone = await attach(phone.device, Loader);
+  else if (await phone.getvar('product') !== 'sargo') throw new PhoneError('This is not a Pixel 3a.');
   show('done', '<h2>Going back to Android</h2><p>Leave the cable connected.</p>');
+  const loader = await fetchChecked(manifest.loader, () => status('Downloading'));
+  const { choice } = await look(loader, async (table, androids) => androids[0]);
   status('Erasing');
-  await phone.command('set_active:a');
   await phone.command('erase:userdata', { ms: 180000 });
   await phone.command('erase:metadata', { ms: 30000 });
+  await phone.command(`set_active:${choice}`);
   await phone.leave('reboot');
   await phone.close(); phone = null;
-  show('done', '<h2>Android starts</h2><p>It sets itself up like a new phone. You can lock the bootloader again only after you have installed Android anew with Google’s Android Flash Tool, because slot B still holds parts of LiberNT.</p>');
+  show('done', '<h2>Android starts</h2><p>It sets itself up like a new phone. You can lock the bootloader again only after you have installed Android anew with Google’s Android Flash Tool, because one slot still holds parts of LiberNT.</p>');
 }
 
 // --- Begin

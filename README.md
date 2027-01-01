@@ -3,18 +3,26 @@
 **[Open the installer](https://gmaxpwnage.github.io/libernt-pixel3a-installer/)** in Chrome or Edge on a computer. It installs
 [LiberNT](https://github.com/LiberNT/LiberNT) on a Google Pixel 3a over USB, without any other program.
 
-> **Not tried on a real phone yet.** The page passes its tests against a simulated phone, and the image starts in an emulator. It erases the phone.
+> **It erases the phone.** The installer has been used on one real Pixel 3a so far.
 
 ## What it does
 
 1. Downloads everything (about 450 MB) and checks it, before the phone is touched.
-2. Starts U-Boot from the phone's memory with `fastboot boot`.
-3. Checks the phone, which only reads: the partitions lie where they are expected, slot A holds a complete Android, and slot B has its start programs.
-4. Writes `vendor_b` (boot files), `userdata` (drive C:) and `boot_b` (U-Boot), reads them back and compares them.
-5. Makes slot B the active one and restarts.
+2. Starts U-Boot from the phone's memory with `fastboot boot`. It only reads: which slot holds a complete Android, whether the other slot has its start programs,
+   and the partition table. The IDs of the phone's disk and partition also come from there, because the phone's bootloader does not tell them.
+   LiberNT goes into the slot that Android does not use.
+3. Returns to the phone's own bootloader, which does all the writing with the usual fastboot commands: `flash:vendor_a` or `_b` (boot files), `erase:userdata` and
+   `flash:userdata` (drive C:, as Android sparse images), `flash:boot_a` or `_b` (U-Boot).
+4. Compares the vendor and boot partitions with `oem sha1sum`. The bootloader gives no checksums of `userdata`; there it only reports whether writing worked.
+5. Makes the slot of LiberNT the active one and restarts.
 
-Nothing else is written, except for the marks of the boot slots in the partition table. The installer erases only whole erase groups inside of a partition.
-Android stays in slot A, because LiberNT copies the phone's firmware from there at its first start. "Go back to Android" on the page makes slot A active and erases `userdata`.
+Three things about the bootloader (read from the code of b4s4-0.4-8048689): it leaves the vendor partitions to Android's fastbootd unless `oem allow-flash-super` came before, and it
+answers `OKAY` to a sparse image before it writes it. A failure is only reported to the next sparse image, so the page ends each piece with one that holds no data.
+It also changes raw boot images: if the command line or the OS version in the header is empty, as in U-Boot's, it fills them in from the boot partition of the active slot. It leaves
+sparse images alone, so the page sends U-Boot as one.
+
+Android stays in its slot, because LiberNT copies the phone's firmware from there at its first start. "Go back to Android" on the page finds that slot, erases `userdata` and
+makes the slot active. U-Boot reads its own slot from the command line of the phone's bootloader, and lets LiberNT write only to `vendor` of that slot and `userdata`.
 
 The images hold no firmware of Google or Qualcomm and no data of a phone. The page puts the IDs of the phone's disk and partition into the boot files while it
 installs. U-Boot takes the addresses of the radios from the phone's own bootloader.

@@ -1,10 +1,11 @@
-// A pretended Pixel 3a for navigator.usb: stock bootloader, then the U-Boot loader. Keeps written sectors in memory, by pieces.
-// window.PHONE sets the case: { product, unlocked, group, gone, table, reads, flip, serialChanges }
+// A pretended Pixel 3a for navigator.usb: the stock bootloader (flash, erase and sha1sum as in the code of b4s4-0.4-8048689) and the
+// U-Boot loader, which only reads here. Keeps written sectors in memory, by pieces.
+// window.PHONE sets the case: { product, unlocked, slot, reads, serialChanges, limit, old, never, flip, failAt, unplugAt }
 (() => {
   const P = window.PHONE, enc = new TextEncoder(), dec = new TextDecoder(), SECTOR = 512;
   const T = new Uint32Array(256).map((_, i) => { let c = i; for (let k = 0; k < 8; k++) c = c & 1 ? (c >>> 1) ^ 0xedb88320 : c >>> 1; return c; });
   const crc = d => { let c = ~0; for (let i = 0; i < d.length; i++) c = (c >>> 8) ^ T[(c ^ d[i]) & 255]; return ~c >>> 0; };
-  const S = window.STATE = { mode: 'stock', slot: P.slot ?? 'a', log: [], writes: [], erases: [], booted: 0, erased: [], unlocked: P.unlocked ?? 'yes', problems: [] };
+  const S = window.STATE = { mode: 'stock', slot: P.slot ?? 'a', log: [], writes: [], booted: 0, erased: [], sums: [], unlocked: P.unlocked ?? 'yes', problems: [] };
   const disk = new Map(); // sector / 2048 → 1 MB
   const MB = 2048;
   const fixed = (P.reads ?? []).map(([at, b64]) => [at, Uint8Array.from(atob(b64), c => c.charCodeAt(0))]);
@@ -21,18 +22,57 @@
   function shell(c) {
     c = c.replaceAll('$fastboot_addr_r', '1a000000'); const w = c.split(' ');
     if (c === 'mmc dev 0') return say('switch to partitions #0, OK\nmmc0(part 0) is current device');
-    if (c === 'mmc info') return say(`Device: mmc@7c4000\nCapacity: 58.2 GiB\nErase Group Size: ${P.group ?? '512 KiB'}\nHC WP Group Size: 8 MiB`);
     if (w[0] === 'setenv') { env[w[1]] = w[2]; return; }
     if (w[0] === 'mw.l') { memory = memory.slice(); new DataView(memory.buffer).byteLength >= 4 && memory.set([0xef, 0xbe, 0xad, 0xde]); return; }
-    if (w[0] === 'mmc' && w[1] === 'read') { const [a, n] = [parseInt(w[3], 16), parseInt(w[4], 16)]; memory = read(a, n); if (P.flip === a) memory[5] ^= 1; return say(`\nMMC read: dev # 0, block # ${a}, count ${n} ... ${n} blocks read: OK`); }
-    if (w[0] === 'mmc' && w[1] === 'write') { const [a, n] = [parseInt(w[3], 16), parseInt(w[4], 16)]; if (memory.length < n * SECTOR) S.problems.push('write without data'); S.writes.push([a, n]); write(a, memory.subarray(0, n * SECTOR)); return say(`\nMMC write: dev # 0, block # ${a}, count ${n} ... ${n} blocks written: OK`); }
-    if (w[0] === 'mmc' && w[1] === 'erase') { const [a, n] = [parseInt(w[2], 16), parseInt(w[3], 16)]; S.erases.push([a, n]); erase(a, n); return say(`\nMMC erase: dev # 0, block # ${a}, count ${n} ... ${n} blocks erased: OK`); }
-    if (w[0] === 'crc32') return say(`crc32 for ${w[1]} ... ${w[2]} ==> ${crc(memory.subarray(0, parseInt(w[2], 16))).toString(16).padStart(8, '0')}`);
+    if (w[0] === 'mmc' && w[1] === 'read') { const [a, n] = [parseInt(w[3], 16), parseInt(w[4], 16)]; memory = read(a, n); return say(`\nMMC read: dev # 0, block # ${a}, count ${n} ... ${n} blocks read: OK`); }
     if (c === 'pmic dev pmic@0') return say('dev: 0 @ pmic@0');
     if (c === 'pmic write 0x88f 0x04') { S.toBootloader = true; return; }
     S.problems.push('unknown: ' + c); return false;
   }
+  // --- Flashing with the stock bootloader
+  const parts = new Map(); // from the partition table
+  { const d = read(0, 34), v = new DataView(d.buffer); for (let i = 0; i < 128 && 1152 + 128 * i <= d.length; i++) { const a = 1024 + 128 * i, first = Number(v.getBigUint64(a + 32, true)); if (first) parts.set(new TextDecoder('utf-16le').decode(d.subarray(a + 56, a + 128)).replace(/\0.*$/, ''), [first, Number(v.getBigUint64(a + 40, true)) - first + 1]); } }
+  let allowed = false, failed = null, flashes = 0;
+  const logical = n => /^(system|vendor|product)_[ab]$/.test(n) && !allowed && !P.old;
+  function put(first, d) { S.writes.push([first, d.length / SECTOR]); if (++flashes === P.failAt) return false; write(first, d); return true; }
+  // What the bootloader does to a raw image for boot_x that has no command line or no OS version: it takes them from the boot partition
+  // of the active slot, and writes that. Sparse images stay as they are.
+  function complete(d) {
+    const v = new DataView(d.buffer, d.byteOffset, d.length), old = read(parts.get(`boot_${S.slot}`)[0], 8), android = x => dec.decode(x.subarray(0, 8)) === 'ANDROID!';
+    if (!android(d) || v.getUint32(0x28, true) > 2 || (d[0x40] && v.getUint32(0x2c, true)) || !android(old)) return;
+    if (!d[0x40]) d.set(old.subarray(0x40, 0x240), 0x40);
+    if (!v.getUint32(0x2c, true)) d.set(old.subarray(0x2c, 0x30), 0x2c);
+  }
+  function flash(n) {
+    if (!memory.length) return 'FAILno data available to flash';
+    if (logical(n)) return 'FAILPartition should be flashed in fastbootd';
+    const d = memory, v = new DataView(d.buffer, d.byteOffset, d.length), [first, sectors] = parts.get(n) ?? []; memory = new Uint8Array(0);
+    if (!first) return `FAIL(${n}) No such partition`;
+    if (v.byteLength >= 0x660 && /^boot_/.test(n)) complete(d);
+    if (d.length < 29 || v.getUint32(0, true) !== 0xed26ff3a) return d.length > sectors * SECTOR || !put(first, d.length % SECTOR ? S.problems.push('odd image') && d : d) ? 'FAILFailed to write to partition' : 'OKAY';
+    if (failed) { failed = null; return 'FAILChunk write failed'; } // of the image before this one
+    if (v.getUint16(4, true) !== 1 || v.getUint16(8, true) !== 28 || v.getUint16(10, true) !== 12) return 'FAILSparse version not supported';
+    const block = v.getUint32(12, true), total = v.getUint32(16, true); let a = 28, b = 0; const todo = [];
+    if (block * total > sectors * SECTOR) return 'FAILImage size bigger than partition';
+    for (let i = 0; i < v.getUint32(20, true); i++) {
+      const kind = v.getUint16(a, true), count = v.getUint32(a + 4, true), size = v.getUint32(a + 8, true);
+      if (kind === 0xcac1) { if (size !== 12 + count * block || a + size > d.length) return `FAILChunk(${i}) total size mismatch`; todo.push([first + b * block / SECTOR, d.subarray(a + 12, a + size)]); }
+      else if (kind !== 0xcac3 || size !== 12) return `FAILChunk(${i}) unknown type`;
+      a += size; b += count;
+    }
+    if (b !== total || a !== d.length) S.problems.push('sparse image does not add up');
+    for (const [s, x] of todo) if (!put(s, x)) failed = true; // OKAY comes all the same, as from the phone
+    return 'OKAY';
+  }
+  async function sha1sum(n, from, size) {
+    if (!/^(vendor|boot|abl|dtbo)_[ab]$/.test(n)) return reply(`FAILNot allowed to sha1sum the partition ${n}`.slice(0, 64));
+    if (from % 4096 || size % 4096 || !size) return reply('FAILOffset and size must be 4KB aligned');
+    const d = read(parts.get(n)[0] + from / SECTOR, size / SECTOR); if (P.flip === n) d[5] ^= 1;
+    const h = [...new Uint8Array(await crypto.subtle.digest('SHA-1', d))].map(x => x.toString(16).padStart(2, '0')).join('');
+    S.sums.push(n); reply(`INFOHash: partition=${n} size=0x${size.toString(16)}`, 'INFOsha1sum:', 'INFO' + h.toUpperCase(), 'OKAY');
+  }
   function restart(mode, ms = 300) {
+    allowed = false; failed = null;
     const old = device; old.gone = true; if (waiting) { waiting = null; old.fail?.(new DOMException('The device was disconnected.', 'NetworkError')); }
     device = null; S.mode = mode;
     setTimeout(() => { queue = []; device = mode === 'off' ? null : make(); if (P.serialChanges && mode === 'loader') granted = false; }, ms);
@@ -41,7 +81,7 @@
     S.log.push(c); if (c.length > 64) S.problems.push('too long: ' + c);
     const stock = S.mode === 'stock';
     if (c.startsWith('getvar:')) {
-      const v = { product: P.product ?? 'sargo', unlocked: S.unlocked, 'current-slot': S.slot, 'version-bootloader': stock ? 'b4s4-0.4-8048689' : 'U-Boot 2027.01-rc5', 'battery-voltage': '4100', 'battery-soc-ok': 'yes' }[c.slice(7)];
+      const v = { product: P.product ?? 'sargo', unlocked: S.unlocked, 'current-slot': S.slot, 'version-bootloader': stock ? 'b4s4-0.4-8048689' : 'U-Boot 2027.01-rc5', 'battery-voltage': '4100', 'battery-soc-ok': 'yes', 'max-download-size': P.limit ?? '0x10000000' }[c.slice(7)];
       return reply(v === undefined ? 'FAILGetVar Variable Not found' : 'OKAY' + v);
     }
     if (c.startsWith('download:')) { expect = parseInt(c.slice(9), 16); got = new Uint8Array(expect); at = 0; return reply('DATA' + c.slice(9)); }
@@ -49,7 +89,10 @@
       if (c === 'boot') { if (dec.decode(memory.subarray(0, 8)) !== 'ANDROID!') return reply('FAILno image'); reply('OKAY'); S.booted++; return setTimeout(() => restart('loader'), 50); }
       if (c === 'flashing unlock') { if (P.refuse) return reply('FAILflashing unlock is not allowed'); reply('OKAY'); S.unlocked = 'yes'; return setTimeout(() => restart('stock'), 50); }
       if (/^set_active:[ab]$/.test(c)) { S.slot = c.slice(-1); return reply('OKAY'); }
-      if (c.startsWith('erase:')) { S.erased.push(c.slice(6)); return reply('OKAY'); }
+      if (c.startsWith('erase:')) { const n = c.slice(6); if (logical(n)) return reply('FAILPartition should be erased in fastbootd'); S.erased.push(n); if (parts.has(n)) erase(...parts.get(n)); return reply('OKAY'); }
+      if (c.startsWith('flash:')) return reply(flash(c.slice(6)));
+      if (c === 'oem allow-flash-super') { if (P.old || P.never) return reply('FAILInvalid oem command allow-flash-super'); allowed = true; return reply('OKAY'); }
+      if (c.startsWith('oem sha1sum ')) { const w = c.split(' '); return P.old ? reply('FAILInvalid oem command sha1sum') : void sha1sum(w[2], +w[3], +w[4]); }
       if (c === 'reboot') { S.started = S.slot; return setTimeout(() => restart('off'), 20); } // without an answer
     } else {
       if (c === 'oem console') { if (!recorded.length) return reply('FAILEmpty console'); const r = recorded; recorded = []; return reply(...r.map(l => 'INFO' + l), 'OKAY'); }

@@ -48,7 +48,7 @@ def main():
                       'file': 'boot_b-000.gz', 'fileSize': len(z), 'sha256': hashlib.sha256(z).hexdigest()}]})
     d = open(ram, 'rb').read(); open(os.path.join(out, 'loader.img'), 'wb').write(d)
     commits = {n[7:]: open(os.path.join(src, n)).read().strip() for n in sorted(os.listdir(src)) if n.startswith('commit-')}
-    m = {'format': 1, 'version': version, 'date': time.strftime('%Y-%m-%d'), 'commits': commits,
+    m = {'format': 1, 'slots': ['a', 'b'], 'version': version, 'date': time.strftime('%Y-%m-%d'), 'commits': commits,
          'loader': {'file': 'loader.img', 'fileSize': len(d), 'sha256': hashlib.sha256(d).hexdigest()}, 'partitions': partitions}
     json.dump(m, open(os.path.join(out, 'manifest.json'), 'w'), indent=1)
     every = [p for q in partitions for p in q['pieces']]
