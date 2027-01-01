@@ -338,6 +338,6 @@ else {
     if (manifest.format !== 1) throw new Error('this page is outdated, reload it');
     $('version').textContent = `LiberNT ${manifest.version}.`;
     usb.addEventListener('disconnect', e => { if (phone?.device === e.device) log('The phone disconnected'); });
-    start();
+    start(); $('android').disabled = false;
   } catch (e) { show('connect', '<h2>The installer could not load</h2>', ['Try again', async () => location.reload()]); problem(e.message); }
 }
