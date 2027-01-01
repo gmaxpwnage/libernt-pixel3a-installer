@@ -1,0 +1,114 @@
+diff --git a/arch/arm/mach-snapdragon/board.c b/arch/arm/mach-snapdragon/board.c
+index 034a94a4..d3685ced 100644
+--- a/arch/arm/mach-snapdragon/board.c
++++ b/arch/arm/mach-snapdragon/board.c
+@@ -11,6 +11,7 @@
+ #define pr_fmt(fmt) "QCOM: " fmt
+ 
+ #include <asm/psci.h>
++#include <blk.h>
+ #include <dm/ofnode.h>
+ #include <env.h>
+ #include <fdt_support.h>
+@@ -22,6 +23,7 @@
+ #include <lmb.h>
+ #include <malloc.h>
+ #include <net.h>
++#include <part.h>
+ #include <scsi.h>
+ #include <soc/qcom/smem.h>
+ #include <sort.h>
+@@ -285,10 +287,93 @@ static void qcom_set_wlan_region(void *blob)
+ 		fdt_setprop_string(blob, node, "libernt,region", regions[number[0] - '0']);
+ }
+ 
++/* Google's bootloader passes the address of the Bluetooth radio as text next to the one of the Wi-Fi
++ * adapter. The upstream devicetree does not describe the radio, so add its node with the address,
++ * lowest byte first. An image that already has the node keeps it.
++ */
++static void sargo_add_bluetooth(void *blob)
++{
++	const void *fdt = (const void *)get_prev_bl_fdt_addr();
++	u8 address[ARP_HLEN], reversed[ARP_HLEN];
++	const char *text;
++	int node, i;
++
++	if (!fdt || fdt_check_header(fdt) || fdt_path_offset(blob, "/soc@0/bluetooth@898000") >= 0)
++		return;
++
++	node = fdt_path_offset(fdt, "/chosen/cdt/cdb2");
++	if (node < 0)
++		return;
++
++	text = fdt_stringlist_get(fdt, node, "bt_addr", 0, NULL);
++	if (!text)
++		return;
++
++	string_to_enetaddr(text, address);
++	if (!is_valid_ethaddr(address))
++		return;
++	for (i = 0; i < ARP_HLEN; i++)
++		reversed[i] = address[ARP_HLEN - 1 - i];
++
++	node = fdt_path_offset(blob, "/soc@0");
++	if (node < 0)
++		return;
++	node = fdt_add_subnode(blob, node, "bluetooth@898000");
++	if (node < 0)
++		return;
++
++	/* The radio's driver only starts on a complete node, so the compatible comes last */
++	if (fdt_setprop_u64(blob, node, "reg", 0x898000) ||
++	    fdt_appendprop_u64(blob, node, "reg", 0x4000) ||
++	    fdt_setprop(blob, node, "local-bd-address", reversed, sizeof(reversed)) ||
++	    fdt_setprop_string(blob, node, "status", "okay") ||
++	    fdt_setprop_string(blob, node, "compatible", "qca,wcn3990"))
++		printf("Bluetooth: the node is incomplete\n");
++}
++
++/* The last range that LiberNT may write is vendor_b together with userdata. Phones have storage chips
++ * of slightly different sizes and userdata takes what is left, so end the range where it ends.
++ */
++static void sargo_fit_storage(void *blob)
++{
++	struct disk_partition vendor, userdata;
++	struct blk_desc *desc;
++	const fdt32_t *cells;
++	fdt32_t ranges[4];
++	int node, len;
++
++	node = fdt_path_offset(blob, "/soc@0/mmc@7c4000");
++	if (node < 0)
++		return;
++	cells = fdt_getprop(blob, node, "libernt,writable-sectors", &len);
++	if (!cells || len != sizeof(ranges))
++		return;
++	memcpy(ranges, cells, sizeof(ranges));
++
++	desc = blk_get_dev("mmc", 0);
++	if (!desc || part_get_info_by_name(desc, "vendor_b", &vendor) < 1 ||
++	    part_get_info_by_name(desc, "userdata", &userdata) < 1 ||
++	    vendor.start != fdt32_to_cpu(ranges[2]) ||
++	    userdata.start != vendor.start + vendor.size ||
++	    userdata.start + userdata.size > desc->lba) {
++		/* Not the table this was made for: LiberNT writes nothing without the property */
++		printf("Storage: unexpected partitions, it stays read-only\n");
++		fdt_delprop(blob, node, "libernt,writable-sectors");
++		return;
++	}
++
++	ranges[3] = cpu_to_fdt32(vendor.size + userdata.size);
++	fdt_setprop_inplace(blob, node, "libernt,writable-sectors", ranges, sizeof(ranges));
++}
++
+ /* Boards with their own changes replace this */
+ __weak int ft_board_setup(void *blob, struct bd_info *bd)
+ {
+ 	qcom_set_wlan_region(blob);
++	if (!fdt_node_check_compatible(blob, 0, "google,sargo")) {
++		sargo_add_bluetooth(blob);
++		sargo_fit_storage(blob);
++	}
+ 
+ 	return 0;
+ }

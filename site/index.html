@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Install LiberNT on a Pixel 3a</title>
+<meta name="description" content="Installs LiberNT on a Google Pixel 3a from the browser.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='4' y='1' width='8' height='14' rx='1.5' fill='%230067c0'/%3E%3Crect x='5' y='3' width='6' height='9' fill='white'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+<main>
+  <header>
+    <h1>Install LiberNT on a Pixel 3a</h1>
+    <p>LiberNT is a free, Windows-compatible operating system. This page puts it on the phone over USB.</p>
+  </header>
+
+  <p class="note"><b>Test version.</b> This installer has passed its tests with a simulated phone, but nobody has used it on a real one yet.</p>
+
+  <ol id="steps" aria-label="Progress"><li data-step="connect">Connect</li><li data-step="unlock">Unlock</li><li data-step="install">Install</li><li data-step="done">Done</li></ol>
+
+  <section id="card" aria-live="polite">
+    <div id="view"></div>
+    <div id="work" hidden>
+      <progress id="bar" max="1" value="0"></progress>
+      <p id="status"></p>
+    </div>
+    <p id="problem" role="alert" hidden></p>
+    <div class="buttons"><button id="main" hidden></button><button id="second" class="quiet" hidden></button></div>
+  </section>
+
+  <details id="back"><summary>Go back to Android</summary>
+    <p>This erases LiberNT with all files in it and starts Android from slot A, which the installation leaves in place. Android then sets itself up like a new phone.</p>
+    <button id="android" class="quiet">Go back to Android</button>
+  </details>
+  <details><summary>The phone does not show up</summary>
+    <ul>
+      <li>The phone must show its bootloader, with the word <b>Start</b> at the top. Android itself does not work.</li>
+      <li>Use a cable that carries data, and a USB port of the computer, not a hub.</li>
+      <li>Close other programs that use the phone, such as <code>adb</code>, <code>fastboot</code> or Android Studio.</li>
+      <li><b>Windows:</b> if the phone is listed but cannot be opened, install the <a href="https://developer.android.com/studio/run/win-usb">Google USB driver</a> for it in Device Manager.</li>
+      <li><b>Linux:</b> your user needs access to the phone. Install the package <code>android-udev</code>, <code>android-sdk-platform-tools-common</code> or similar, and plug the phone in again.</li>
+    </ul>
+  </details>
+  <details><summary>What works and what does not</summary>
+    <p>Screen, touch, Wi-Fi, Bluetooth, mobile data, calls, cameras, sound and the fingerprint sensor work. This is a test version: expect crashes, and do not rely on it for emergency calls.
+      The <a href="https://github.com/gmaxpwnage/libernt-pixel3a#readme">project page</a> has the details.</p>
+    <p>The download contains no firmware of Google or Qualcomm. LiberNT copies that from the phone's own Android at the first start.</p>
+  </details>
+  <details id="logbox"><summary>Log</summary><pre id="log"></pre><button id="copy" class="quiet">Copy log</button></details>
+
+  <footer><span id="version"></span> <a href="https://github.com/gmaxpwnage/libernt-pixel3a-installer">Source</a> · <a href="https://github.com/gmaxpwnage/libernt-pixel3a-installer/issues">Report a problem</a> · Not connected with Google or Microsoft. No warranty.</footer>
+</main>
+<script type="module" src="app.js"></script>
+</html>
