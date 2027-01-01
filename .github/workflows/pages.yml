@@ -1,0 +1,31 @@
+# Publishes site/ together with the files of the newest release. Files of a release cannot be read by a page directly, so the page gets its own copy.
+name: Pages
+on:
+  push: { branches: [main] }
+  release: { types: [released] }
+  workflow_dispatch:
+permissions: { contents: read, pages: write, id-token: write }
+concurrency: { group: pages }
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: { name: github-pages, url: '${{ steps.deploy.outputs.page_url }}' }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Add the images
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          mkdir site/images
+          gh release download --repo "$GITHUB_REPOSITORY" --dir site/images
+          python3 - <<'PY'
+          import hashlib, json
+          m = json.load(open('site/images/manifest.json'))
+          for p in [m['loader']] + [p for q in m['partitions'] for p in q['pieces']]:
+              assert hashlib.sha256(open('site/images/' + p['file'], 'rb').read()).hexdigest() == p['sha256'], p['file']
+          PY
+          du -sh site
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: site }
+      - id: deploy
+        uses: actions/deploy-pages@v4
